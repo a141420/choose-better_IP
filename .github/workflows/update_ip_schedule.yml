@@ -78,9 +78,27 @@ jobs:
               except ValueError:
                   print(line, '榜首不是 IPv4，保留原 DNS')
                   continue
-              if port != '443' or not any(addr in net for net in networks):
-                  print(line, '榜首不在 Cloudflare IPv4 范围内或端口非 443，保留原 DNS')
+              if port != '443' or not addr.is_global:
+                  print(line, '榜首不是公网 IPv4:443，保留原 DNS')
                   continue
+              if not any(addr in net for net in networks):
+                  # /ips 以外仍只取榜首。核实 ARIN 注册组织和覆盖的地址范围。
+                  try:
+                      url = 'https://rdap.arin.net/registry/ip/' + str(addr)
+                      with urllib.request.urlopen(url, timeout=15) as response:
+                          data = json.load(response)
+                          arin = response.url.startswith('https://rdap.arin.net/')
+                      owner = any(e.get('handle') == 'CLOUD14' and 'registrant' in e.get('roles', [])
+                                  for e in data.get('entities', []))
+                      start = ipaddress.IPv4Address(data['startAddress'])
+                      end = ipaddress.IPv4Address(data['endAddress'])
+                      confirmed = arin and owner and start <= addr <= end
+                  except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                      confirmed = False
+                  if not confirmed:
+                      print(line, '无法确认榜首属于 Cloudflare，保留原 DNS')
+                      continue
+                  print(line, 'ARIN 已确认榜首登记在 Cloudflare 名下', addr)
               name, ip = line + '.' + domain, str(addr)
               record, = dns('?type=A&name=' + name)
               if record['name'] != name or record['type'] != 'A' or record['proxied']:
