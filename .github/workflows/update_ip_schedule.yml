@@ -36,3 +36,58 @@ jobs:
           git add output/uouin.txt
           git diff --staged --quiet || git commit -m "更新优选IP列表 $(date -u +'%Y-%m-%d %H:%M UTC')"
           git push
+
+      - name: 将三网各自的第一名发布到 Cloudflare DNS
+        if: success() && github.ref == 'refs/heads/main'
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ZONE_ID: ${{ secrets.CF_ZONE_ID }}
+          CF_DNS_ZONE: ${{ secrets.CF_DNS_ZONE }}
+        run: |
+          python3 -I - <<'PY'
+          import ipaddress, json, os, urllib.request
+          from pathlib import Path
+
+          token, zone, domain = (os.environ[k] for k in ('CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DNS_ZONE'))
+          if not all((token, zone, domain)):
+              raise SystemExit('Cloudflare DNS secrets are missing')
+          api = 'https://api.cloudflare.com/client/v4'
+          with urllib.request.urlopen(api + '/ips', timeout=15) as response:
+              networks = [ipaddress.ip_network(n) for n in json.load(response)['result']['ipv4_cidrs']]
+
+          def dns(path, ip=None):
+              req = urllib.request.Request(api + '/zones/' + zone + '/dns_records' + path,
+                  headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'},
+                  method='PATCH' if ip else 'GET', data=json.dumps({'content': ip}).encode() if ip else None)
+              with urllib.request.urlopen(req, timeout=15) as response:
+                  reply = json.load(response)
+              if not reply['success']:
+                  raise RuntimeError('DNS request failed')
+              return reply['result']
+
+          # 按原文件顺序取每家第一条，不重排，也不使用多线或 IPv6 代替。
+          rows = Path('output/uouin.txt').read_text(encoding='utf-8').splitlines()
+          for label, line in [('电信', 'ct'), ('联通', 'cu'), ('移动', 'cm')]:
+              first = next((r for r in rows if r.partition('#')[2].split('|')[0].strip() == label + '优选'), None)
+              if first is None:
+                  print(line, '本轮无结果，保留原 DNS')
+                  continue
+              ip, _, port = first.partition('#')[0].rpartition(':')
+              try:
+                  addr = ipaddress.IPv4Address(ip)
+              except ValueError:
+                  print(line, '榜首不是 IPv4，保留原 DNS')
+                  continue
+              if port != '443' or not any(addr in net for net in networks):
+                  print(line, '榜首不在 Cloudflare IPv4 范围内或端口非 443，保留原 DNS')
+                  continue
+              name, ip = line + '.' + domain, str(addr)
+              record, = dns('?type=A&name=' + name)
+              if record['name'] != name or record['type'] != 'A' or record['proxied']:
+                  raise SystemExit(line + ': expected an existing DNS-only A record')
+              if record['content'] != ip:
+                  record = dns('/' + record['id'], ip)
+                  if record['content'] != ip:
+                      raise SystemExit(line + ': update failed')
+              print(line, 'DNS matches rank 1', ip)
+          PY
